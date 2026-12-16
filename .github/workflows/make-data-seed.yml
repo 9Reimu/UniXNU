@@ -50,16 +50,159 @@ jobs:
         run: |
           df -h
           python3 - <<'PY'
-          import contextlib
+          import concurrent.futures
+          import hashlib
+          import json
           import os
+          import struct
           import sys
+          import time
+          import urllib.request
+          import zipfile
+          from pathlib import Path
+
           sys.path.insert(0, "scripts")
           from unixnu.cli import parser
           from unixnu.config import Context
           from unixnu.ipsw import Ipsw
+
           ctx = Context(parser().parse_args(["build", "payload", "-D", "device", "--os", "macos-27"]))
-          with contextlib.redirect_stdout(sys.stderr):
-              image = Ipsw(ctx).disk_image("OS")
+          source = Ipsw(ctx)
+          component = "OS"
+          name, size, compressed = source.info(component)
+          destination = source.cache / Path(name).name
+          record = destination.with_suffix(destination.suffix + ".json")
+          print(f"OS component: {name} ({size >> 20} MiB, {compressed >> 20} MiB compressed)", flush=True)
+
+
+          def upstream():
+              return source.disk_image(component)
+
+
+          if not source.remote or destination.is_file() and destination.stat().st_size == size:
+              image = upstream()
+          else:
+              entry = source.zip.getinfo(name)
+              source.stream.seek(entry.header_offset)
+              header = source.stream.read(30)
+              fields = struct.unpack("<IHHHHHIIIHH", header)
+              signature, _, _, method, _, _, _, _, _, fnlen, extralen = fields
+              data_offset = entry.header_offset + 30 + fnlen + extralen
+              if signature != 0x04034B50 or method != zipfile.ZIP_STORED or entry.compress_size != size:
+                  print(
+                      f"Falling back to upstream extraction (method={method}, compressed={entry.compress_size}, size={size})",
+                      flush=True,
+                  )
+                  image = upstream()
+              else:
+                  print(f"Downloading {name}: {size >> 20} MiB from offset {data_offset} with 4 workers", flush=True)
+                  source.cache.mkdir(parents=True, exist_ok=True)
+                  partial = destination.with_suffix(destination.suffix + ".partial")
+                  CHUNK = 64 << 20
+                  WORKERS = 4
+                  ATTEMPTS = 10
+                  url = source.spec
+                  fd = os.open(partial, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+                  try:
+                      os.ftruncate(fd, size)
+
+                      def fetch_chunk(start, end):
+                          want = end - start + 1
+                          buf = bytearray()
+                          attempt = 0
+                          while len(buf) < want:
+                              attempt += 1
+                              req_start = start + len(buf)
+                              try:
+                                  req = urllib.request.Request(
+                                      url,
+                                      headers={
+                                          "Range": f"bytes={req_start}-{end}",
+                                          "Accept-Encoding": "identity",
+                                      },
+                                  )
+                                  with urllib.request.urlopen(req, timeout=120) as resp:
+                                      if resp.status != 206:
+                                          raise IOError(f"HTTP {resp.status}")
+                                      while len(buf) < want:
+                                          block = resp.read(min(8 << 20, want - len(buf)))
+                                          if not block:
+                                              break
+                                          buf.extend(block)
+                                      if len(buf) < want:
+                                          raise IOError(f"short read: {len(buf)}/{want}")
+                                      return bytes(buf)
+                              except Exception as exc:
+                                  if attempt >= ATTEMPTS:
+                                      raise RuntimeError(f"range {start}-{end} failed after {ATTEMPTS} attempts: {exc}") from exc
+                                  delay = min(30, 2 ** min(attempt, 5))
+                                  print(
+                                      f"chunk {start >> 20}-{end >> 20} MiB attempt {attempt} failed: {exc}; retrying in {delay}s",
+                                      flush=True,
+                                  )
+                                  time.sleep(delay)
+                          return bytes(buf)
+
+                      pool = concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS)
+                      futures = {}
+                      done = 0
+                      next_report = 256 << 20
+                      try:
+                          for start in range(0, size, CHUNK):
+                              end = min(start + CHUNK, size) - 1
+                              futures[pool.submit(fetch_chunk, start, end)] = (start, end)
+                          for fut in concurrent.futures.as_completed(futures):
+                              start, end = futures[fut]
+                              data = fut.result()
+                              written = os.pwrite(fd, data, start)
+                              if written != len(data):
+                                  raise IOError(f"short write at {start}: {written}/{len(data)}")
+                              done += len(data)
+                              while next_report < size and done >= next_report:
+                                  print(
+                                      f"Download progress: {next_report >> 20} / {size >> 20} MiB "
+                                      f"({next_report * 100.0 / size:.1f}%)",
+                                      flush=True,
+                                  )
+                                  next_report += 256 << 20
+                      except Exception:
+                          pool.shutdown(wait=False, cancel_futures=True)
+                          raise
+                      pool.shutdown(wait=True)
+                      os.fsync(fd)
+                  finally:
+                      os.close(fd)
+
+                  print(f"Download progress: {size >> 20} / {size >> 20} MiB (100.0%)", flush=True)
+                  if partial.stat().st_size != size:
+                      raise RuntimeError(f"incomplete download: {partial.stat().st_size} != {size}")
+                  print("Download complete; verifying SHA-256", flush=True)
+                  digest = hashlib.sha256()
+                  with partial.open("rb") as fh:
+                      while block := fh.read(8 << 20):
+                          digest.update(block)
+                  hexdigest = digest.hexdigest()
+                  pin = source.config.get("sha256", {}).get(Path(name).name)
+                  if pin and hexdigest != pin:
+                      partial.unlink(missing_ok=True)
+                      raise RuntimeError(f"sha256 mismatch: {hexdigest} != {pin}")
+                  record.write_text(
+                      json.dumps(
+                          {
+                              "component": component,
+                              "member": name,
+                              "size": size,
+                              "sha256": hexdigest,
+                              "source": "robust-range-download",
+                          },
+                          indent=2,
+                      )
+                      + "\n"
+                  )
+                  partial.replace(destination)
+                  print(f"Downloaded and verified {name}; invoking upstream AEA decryption", flush=True)
+                  image = source.disk_image(component)
+
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"path={image}\n")
           PY
