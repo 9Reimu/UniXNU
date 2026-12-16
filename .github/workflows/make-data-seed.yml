@@ -1,0 +1,83 @@
+name: make-data-seed
+
+on:
+  workflow_dispatch:
+    inputs:
+      gib:
+        description: "Data volume size in GiB (sheng macOS default: 210)"
+        required: true
+        default: "210"
+
+permissions:
+  contents: read
+
+jobs:
+  seed:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Check out pinned UniXNU
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UniXNU/UniXNU
+          ref: d830d23b0d19c9322d906c21afeca1d6c54aeffe
+          persist-credentials: false
+
+      - name: Check out pinned sheng device repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: mccding/UniXNU-sheng
+          ref: cb28c7320913f7be4594d447c3f5886ba8ce4b81
+          path: device
+          persist-credentials: false
+
+      - name: Init DarwinBoot submodule
+        run: git submodule update --init --depth 1 drivers/DarwinBoot
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+
+      - name: Install ipsw tool
+        run: brew install blacktop/tap/ipsw
+
+      - name: Select sheng macOS defconfig
+        run: ./unixnu defconfig sheng_macos_defconfig -D device --os macos-27
+
+      - name: Extract OS system disk image
+        id: os_image
+        run: |
+          df -h
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import sys
+          sys.path.insert(0, "scripts")
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          ctx = Context(parser().parse_args(["build", "payload", "-D", "device", "--os", "macos-27"]))
+          image = Ipsw(ctx).disk_image("OS")
+          print(f"path={image}")
+          PY
+
+      - name: Generate APFS Data seed
+        env:
+          OS_IMAGE: ${{ steps.os_image.outputs.path }}
+          GIB: ${{ inputs.gib }}
+        run: |
+          sudo python3 scripts/make-macos-data-seed.py \
+            "$OS_IMAGE" \
+            "$RUNNER_TEMP/data.dbr" \
+            --gib "$GIB" \
+            --volume-uuid 79157BD4-6A8C-45D6-A0EB-11FEA89BDE46
+          sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP/data.dbr"
+          ls -lh "$RUNNER_TEMP/data.dbr"
+          shasum -a 256 "$RUNNER_TEMP/data.dbr"
+
+      - name: Upload APFS Data seed
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apfs-data-seed
+          path: ${{ runner.temp }}/data.dbr
+          if-no-files-found: error
+          retention-days: 1
