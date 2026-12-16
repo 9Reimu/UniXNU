@@ -51,7 +51,6 @@ jobs:
           df -h
           python3 - <<'PY'
           import contextlib
-          import io
           import os
           import sys
           sys.path.insert(0, "scripts")
@@ -59,10 +58,8 @@ jobs:
           from unixnu.config import Context
           from unixnu.ipsw import Ipsw
           ctx = Context(parser().parse_args(["build", "payload", "-D", "device", "--os", "macos-27"]))
-          log = io.StringIO()
-          with contextlib.redirect_stdout(log):
+          with contextlib.redirect_stdout(sys.stderr):
               image = Ipsw(ctx).disk_image("OS")
-          sys.stderr.write(log.getvalue())
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"path={image}\n")
           PY
@@ -72,6 +69,7 @@ jobs:
           OS_IMAGE: ${{ steps.os_image.outputs.path }}
           GIB: ${{ inputs.gib }}
         run: |
+          mkdir -p build
           sudo python3 scripts/make-macos-data-seed.py \
             "$OS_IMAGE" \
             "$RUNNER_TEMP/data.dbr" \
